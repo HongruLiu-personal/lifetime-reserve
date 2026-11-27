@@ -96,6 +96,17 @@ def test_build_command_cancel_range_reversed_is_error():
     assert "after" in err
 
 
+def test_build_command_cancel_range_reversed_error_uses_parsed_dates_not_raw_text():
+    # Regression: the error must echo the *parsed* dates, not the raw right-hand
+    # substring — trailing text after a date (e.g. a client-appended signature line)
+    # must not leak into the user-facing message verbatim.
+    args, err, verbose = build_command(
+        "cancel dec 12 to dec 10\n*Sent using* Claude")
+    assert args is None
+    assert "Sent using" not in err
+    assert "Dec 12" in err and "Dec 10" in err
+
+
 def test_build_command_cancel_range_one_side_unparseable_is_error():
     args, err, verbose = build_command("cancel 2026-08-10 to zzzz")
     assert args is None

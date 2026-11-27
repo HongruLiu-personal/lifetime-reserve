@@ -81,7 +81,11 @@ def build_command(raw_text: str):
             if start is None or end is None:
                 return None, cancel_usage, False
             if start > end:
-                return None, f"`{left_s}` is after `{right_s}` — give the range start first.", False
+                # Use the *parsed* dates, not the raw substrings — raw text can carry
+                # trailing junk after the date (e.g. a client-appended signature line)
+                # that would otherwise leak into the user-facing error verbatim.
+                return None, (f"`{start:%b %-d}` is after `{end:%b %-d}` — give the "
+                              "range start first."), False
             date_str = f"{start:%Y-%m-%d} to {end:%Y-%m-%d}"
             label = f"Cancel {start:%a %b %-d}–{end:%a %b %-d}"
             return ["--cancel", date_str], label, verbose
