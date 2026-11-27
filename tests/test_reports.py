@@ -78,18 +78,34 @@ def test_list_report():
 
 
 def test_cancel_report_success():
-    out = build_cancel_report(TARGET, [f"{DATE_LABEL} — 7:00 AM"], 1, [])
+    out = build_cancel_report(TARGET, TARGET, [f"{DATE_LABEL} — 7:00 AM"], 1, [])
     assert f"*Cancelled on {DATE_LABEL}:*" in out
 
 
 def test_cancel_report_found_but_failed():
-    out = build_cancel_report(TARGET, [], 1, [])
+    out = build_cancel_report(TARGET, TARGET, [], 1, [])
     assert "Cancel failed" in out
 
 
 def test_cancel_report_none_found():
-    out = build_cancel_report(TARGET, [], 0, [])
+    out = build_cancel_report(TARGET, TARGET, [], 0, [])
     assert "No reservation to cancel" in out
+
+
+def test_cancel_report_range_success():
+    end = date(2026, 8, 14)
+    end_label = end.strftime("%a %b %-d")
+    out = build_cancel_report(TARGET, end, ["Mon Aug 10 — 7:00 AM", "Fri Aug 14 — 7:00 AM"], 2, [])
+    assert f"{DATE_LABEL}–{end_label}" in out
+    assert "• Mon Aug 10 — 7:00 AM" in out
+    assert "• Fri Aug 14 — 7:00 AM" in out
+
+
+def test_cancel_report_range_none_found():
+    end = date(2026, 8, 14)
+    end_label = end.strftime("%a %b %-d")
+    out = build_cancel_report(TARGET, end, [], 0, [])
+    assert f"No reservation to cancel on {DATE_LABEL}–{end_label}" in out
 
 
 # ── emit_report ──────────────────────────────────────────────────────────────

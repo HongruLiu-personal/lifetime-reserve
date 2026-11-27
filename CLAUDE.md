@@ -12,6 +12,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 .venv/bin/python reserve.py --dry-run                          # show available slots, no booking
 .venv/bin/python reserve.py --slot "2026-03-16 04:30"          # book a specific slot directly (24h)
 .venv/bin/python reserve.py --cancel 2026-08-03                # cancel the reservation on a date
+.venv/bin/python reserve.py --cancel "2026-08-03 to 2026-08-10" # cancel reservations across a date range (or "..")
 .venv/bin/python reserve.py --list                            # list current upcoming reservations
 ```
 
@@ -39,6 +40,7 @@ lifetime_reserve/
 ├── config.py                 # typed frozen Config dataclass, load_config, ConfigError (defaults live here)
 ├── protocol.py               # <<<REPORT>>> markers (engine↔slackbot stdout contract)
 ├── slots.py                  # PURE: collect_slots, rank_slots, auto_pick, pick_by_time, to_api_time, fmt_slots
+├── daterange.py              # PURE: split_range_text ("date to date" / "date..date"), shared by CLI + Slack
 ├── reports.py                # PURE: build_*_report, emit_report
 ├── notify.py                 # Slack posting: post_message/update_message (explicit channel) + notify()
 ├── api/{errors,client}.py    # LifetimeClient — session + auth + all API endpoints
@@ -59,9 +61,24 @@ Config handlers take a `LifetimeClient` + `Config`; the mode handlers raise
 
 **Slack transport.** The Events API (`/events`) is the sole Slack interface: threaded
 replies for channel `@mention` + DM, deployed and live in production. Commands: `reserve`
-(optionally with a date / `date HH:MM`), `cancel <date>`, `list`, plus a `verbose`
-modifier — parsed by `parsing.parse_command_text` / `events.build_command`. The old slash
-commands (`/reserve`, `/cancel`, `/list`) were removed in favor of the Events API.
+(optionally with a date / `date HH:MM`), `cancel <date>` or `cancel <date> to <date>`,
+`list`, plus a `verbose` modifier — parsed by `parsing.parse_command_text` /
+`events.build_command`. The old slash commands (`/reserve`, `/cancel`, `/list`) were
+removed in favor of the Events API.
+
+**Date parsing (Slack only).** `parsing.parse_date_token` accepts `YYYY-MM-DD`, a
+weekday name (`mon`, `tuesday`, ...), a month name + day (`nov 27`, `november 27th`,
+`27 nov`, with or without an explicit year), a numeric date (`11/27`, `11-27`, `MM/DD`
+always — never `DD/MM`), or `today`/`tomorrow`. A date given without a year rolls
+forward to the next year it would land in the future (same rule already used for a
+same-weekday-as-today match, since same-day booking isn't allowed). The CLI's
+`--date`/`--slot`/`--cancel` flags are unaffected — they still require strict
+`YYYY-MM-DD` on each side, since those are automation-facing (cron/launchd).
+`cancel` additionally accepts a range — `<date> to <date>` on Slack, or
+`"<date> to <date>"` / `"<date>..<date>"` passed to `--cancel` on the CLI — split by
+the shared `daterange.split_range_text` and cancelling every reservation found across
+the whole range (`modes.run_cancel`, now `(start_date, end_date, ...)` instead of a
+single day).
 
 **API layer** (`api/client.py`) — endpoints under `https://api.lifetimefitness.com`:
 - `POST /auth/v2/login` → returns `token` (JWE, used as `x-ltf-jwe`) and `ssoId` (used as `x-ltf-ssoid`)

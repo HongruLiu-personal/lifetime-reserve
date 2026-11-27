@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, timedelta
 
 import pytest
 
@@ -41,6 +41,86 @@ def test_parse_same_weekday_rolls_forward_7():
 
 def test_parse_junk_returns_none():
     assert parse_date_token("hello there") is None
+
+
+def test_parse_next_weekday_same_as_bare_weekday():
+    assert parse_date_token("next mon") == parse_date_token("mon")
+    assert parse_date_token("next tuesday") == parse_date_token("tuesday")
+
+
+# ── parse_date_token: month name + day ───────────────────────────────────────
+
+def test_parse_month_name_day_no_year_future_this_year():
+    # Frozen today is Aug 3 2026 — Nov 27 hasn't happened yet this year.
+    assert parse_date_token("nov 27") == date(2026, 11, 27)
+    assert parse_date_token("november 27") == date(2026, 11, 27)
+
+
+def test_parse_month_name_day_ordinal_suffix():
+    assert parse_date_token("november 27th") == date(2026, 11, 27)
+
+
+def test_parse_day_then_month_name():
+    assert parse_date_token("27 nov") == date(2026, 11, 27)
+
+
+def test_parse_month_name_day_past_this_year_rolls_to_next_year():
+    # Frozen today is Aug 3 2026 — Mar 16 already happened this year.
+    assert parse_date_token("mar 16") == date(2027, 3, 16)
+
+
+def test_parse_month_name_day_explicit_year_taken_literally():
+    # Explicit year is never rolled forward, even if it's in the past.
+    assert parse_date_token("nov 27 2025") == date(2025, 11, 27)
+    assert parse_date_token("nov 27, 2026") == date(2026, 11, 27)
+
+
+def test_parse_month_name_day_invalid_day_returns_none():
+    assert parse_date_token("nov 31 2026") is None
+
+
+# ── parse_date_token: numeric MM/DD ──────────────────────────────────────────
+
+def test_parse_numeric_slash_no_year():
+    assert parse_date_token("11/27") == date(2026, 11, 27)
+
+
+def test_parse_numeric_dash_no_year():
+    assert parse_date_token("11-27") == date(2026, 11, 27)
+
+
+def test_parse_numeric_slash_with_4digit_year():
+    assert parse_date_token("11/27/2026") == date(2026, 11, 27)
+
+
+def test_parse_numeric_slash_with_2digit_year():
+    assert parse_date_token("11/27/26") == date(2026, 11, 27)
+
+
+def test_parse_numeric_is_month_slash_day_not_day_slash_month():
+    # Always MM/DD (US-style) — never DD/MM.
+    assert parse_date_token("3/16") == date(2027, 3, 16)
+
+
+def test_parse_numeric_past_this_year_rolls_to_next_year():
+    assert parse_date_token("3/16") == date(2027, 3, 16)
+
+
+# ── parse_date_token: relative words ─────────────────────────────────────────
+
+def test_parse_today():
+    assert parse_date_token("today") == FROZEN_TODAY
+
+
+def test_parse_tomorrow():
+    assert parse_date_token("tomorrow") == FROZEN_TODAY + timedelta(days=1)
+
+
+# ── parse_date_token: Feb 29 edge case ───────────────────────────────────────
+
+def test_parse_feb29_no_year_rolls_to_next_leap_year():
+    # Frozen today is 2026 (not leap); 2027 isn't leap either — next valid Feb 29 is 2028.
+    assert parse_date_token("feb 29") == date(2028, 2, 29)
 
 
 # ── parse_command_text ───────────────────────────────────────────────────────

@@ -23,6 +23,7 @@ Copy `config.json` and fill in your credentials (see [Configuration](#configurat
 .venv/bin/python reserve.py --dry-run                              # show available slots, no booking
 .venv/bin/python reserve.py --slot "2026-03-16 04:30"              # book a specific slot directly (24h format)
 .venv/bin/python reserve.py --cancel 2026-08-03                    # cancel the reservation on a date
+.venv/bin/python reserve.py --cancel "2026-08-03 to 2026-08-10"     # cancel reservations across a date range (or "..")
 .venv/bin/python reserve.py --list                                # list current upcoming reservations
 ```
 

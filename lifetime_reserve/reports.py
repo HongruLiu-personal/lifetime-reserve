@@ -76,15 +76,18 @@ def build_list_report(reservation_labels):
     return "\n".join(parts)
 
 
-def build_cancel_report(target_date, cancelled_labels, found_count, reservation_labels):
+def build_cancel_report(start_date, end_date, cancelled_labels, found_count, reservation_labels):
     today = date.today()
-    date_label = target_date.strftime("%a %b %-d")
-    parts = [f"*Cancel · {today.strftime('%a %b %-d')}*", ""]
+    if start_date == end_date:
+        date_label = start_date.strftime("%a %b %-d")
+    else:
+        date_label = f"{start_date.strftime('%a %b %-d')}–{end_date.strftime('%a %b %-d')}"
+    parts = [f"*Cancel {date_label} · {today.strftime('%a %b %-d')}*", ""]
     if cancelled_labels:
         parts.append(f"*Cancelled on {date_label}:*")
         parts.extend(f"• {l}" for l in cancelled_labels)
     elif found_count:
-        parts.append(f"*Cancel failed on {date_label}* — reservation found but the API rejected the request (see logs)")
+        parts.append(f"*Cancel failed on {date_label}* — reservation(s) found but the API rejected the request (see logs)")
     else:
         parts.append(f"*No reservation to cancel on {date_label}*")
     parts += ["", _upcoming_block(reservation_labels)]

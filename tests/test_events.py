@@ -1,11 +1,29 @@
 import threading
+from datetime import date
 
 import pytest
 
+import lifetime_reserve.slackbot.parsing as parsing
 from lifetime_reserve.config import Config
 from lifetime_reserve.slackbot import events
 from lifetime_reserve.slackbot.events import (
     dedup_seen, should_process_event, build_command, handle_event)
+
+# Freeze "today" to Monday 2026-08-03 so date-dependent parsing (weekday/month-day
+# year inference) in build_command's cancel-range path is deterministic — matches
+# tests/test_parsing.py's frozen date.
+FROZEN_TODAY = date(2026, 8, 3)
+
+
+class _FrozenDate(date):
+    @classmethod
+    def today(cls):
+        return FROZEN_TODAY
+
+
+@pytest.fixture(autouse=True)
+def freeze_today(monkeypatch):
+    monkeypatch.setattr(parsing, "date", _FrozenDate)
 
 
 @pytest.fixture(autouse=True)
@@ -44,6 +62,42 @@ def test_build_command_cancel_verbose():
 
 def test_build_command_cancel_bad_date_is_error():
     args, err, verbose = build_command("cancel not-a-date")
+    assert args is None
+    assert "Usage" in err
+
+
+def test_build_command_cancel_range_iso():
+    args, label, verbose = build_command("cancel 2026-08-10 to 2026-08-14")
+    assert args == ["--cancel", "2026-08-10 to 2026-08-14"]
+    assert label.startswith("Cancel")
+    assert verbose is False
+
+
+def test_build_command_cancel_range_dotdot():
+    args, label, verbose = build_command("cancel 2026-08-10..2026-08-14")
+    assert args == ["--cancel", "2026-08-10 to 2026-08-14"]
+
+
+def test_build_command_cancel_range_flexible_dates():
+    args, label, verbose = build_command("cancel nov 27 to dec 1")
+    assert args[0] == "--cancel"
+    assert " to " in args[1]
+
+
+def test_build_command_cancel_range_verbose():
+    args, label, verbose = build_command("cancel 2026-08-10 to 2026-08-14 verbose")
+    assert args[0] == "--cancel"
+    assert verbose is True
+
+
+def test_build_command_cancel_range_reversed_is_error():
+    args, err, verbose = build_command("cancel 2026-08-14 to 2026-08-10")
+    assert args is None
+    assert "after" in err
+
+
+def test_build_command_cancel_range_one_side_unparseable_is_error():
+    args, err, verbose = build_command("cancel 2026-08-10 to zzzz")
     assert args is None
     assert "Usage" in err
 

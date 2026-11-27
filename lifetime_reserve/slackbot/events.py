@@ -12,6 +12,7 @@ import threading
 from collections import OrderedDict
 
 from lifetime_reserve import notify
+from lifetime_reserve.daterange import split_range_text
 from lifetime_reserve.slackbot.parsing import (
     strip_mention, parse_date_token, parse_command_text)
 
@@ -65,10 +66,29 @@ def build_command(raw_text: str):
         rest = text[len("cancel"):].strip()
         verbose = bool(re.search(r"\bverbose\b", rest, re.IGNORECASE))
         rest = re.sub(r"\bverbose\b", "", rest, flags=re.IGNORECASE).strip()
+
+        cancel_usage = (
+            "Usage: `cancel <date>` or `cancel <date> to <date>` — date can be "
+            "`YYYY-MM-DD`, a weekday name (`Mon`, `Tuesday`, ...), a month/day "
+            "(`Nov 27`, `11/27`), or `today`/`tomorrow`"
+        )
+
+        rng = split_range_text(rest)
+        if rng:
+            left_s, right_s = rng
+            start = parse_date_token(left_s)
+            end = parse_date_token(right_s)
+            if start is None or end is None:
+                return None, cancel_usage, False
+            if start > end:
+                return None, f"`{left_s}` is after `{right_s}` — give the range start first.", False
+            date_str = f"{start:%Y-%m-%d} to {end:%Y-%m-%d}"
+            label = f"Cancel {start:%a %b %-d}–{end:%a %b %-d}"
+            return ["--cancel", date_str], label, verbose
+
         target_date = parse_date_token(rest)
         if target_date is None:
-            return None, ("Usage: `cancel <date>` — date is `YYYY-MM-DD` or a weekday "
-                          "name (`Mon`, `Tuesday`, ...)"), False
+            return None, cancel_usage, False
         date_str = target_date.strftime("%Y-%m-%d")
         label = f"Cancel {target_date.strftime('%a %b %-d')}"
         return ["--cancel", date_str], label, verbose

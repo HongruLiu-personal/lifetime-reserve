@@ -46,8 +46,9 @@ def parse_args(argv=None):
                        help="Book a specific slot: 'YYYY-MM-DD HH:MM' (24h, e.g. '2026-03-16 04:30')")
     group.add_argument("--date", metavar="YYYY-MM-DD",
                        help="Book best preferred slot on a specific date")
-    group.add_argument("--cancel", metavar="YYYY-MM-DD",
-                       help="Cancel reservation on a specific date")
+    group.add_argument("--cancel", metavar="DATE[ to DATE]",
+                       help="Cancel reservation(s): a date (YYYY-MM-DD), or a range "
+                            "('2026-08-03 to 2026-08-10' or '2026-08-03..2026-08-10')")
     group.add_argument("--list", action="store_true", dest="list_reservations",
                        help="List current upcoming reservations")
     parser.add_argument("--no-notify", action="store_true",
@@ -106,9 +107,9 @@ def dispatch(args, client, config):
     """Run the selected mode and return a report string (or None for modes that print
     their own output, e.g. dry-run / interactive)."""
     if args.cancel:
-        target_date, cancelled, found_count = modes.run_cancel(client, config, args.cancel)
+        start_date, end_date, cancelled, found_count = modes.run_cancel(client, config, args.cancel)
         upcoming = modes.fetch_upcoming(client, config)
-        return build_cancel_report(target_date, cancelled, found_count, upcoming)
+        return build_cancel_report(start_date, end_date, cancelled, found_count, upcoming)
     if args.date:
         target_date, booked_slot, reason, slots = modes.run_date(client, config, args.date)
         upcoming = modes.fetch_upcoming(client, config)

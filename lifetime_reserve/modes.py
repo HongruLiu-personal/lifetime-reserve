@@ -15,6 +15,7 @@ from datetime import date, datetime, timedelta
 import requests
 
 from lifetime_reserve.config import ConfigError
+from lifetime_reserve.daterange import split_range_text
 from lifetime_reserve.slots import (
     collect_slots, to_api_time, auto_pick, pick_by_time, fmt_slots, rank_slots)
 
@@ -439,21 +440,31 @@ def run_date(client, config, date_str):
 
 
 def run_cancel(client, config, date_str):
-    """Cancel reservation(s) on a specific date. Returns (target_date, cancelled_labels, found_count).
+    """Cancel reservation(s) on a date, or across a range ("YYYY-MM-DD to YYYY-MM-DD" /
+    "YYYY-MM-DD..YYYY-MM-DD"). Returns (start_date, end_date, cancelled_labels, found_count)
+    — start_date == end_date for an ordinary single-date cancel.
 
-    Raises ValueError on a malformed date, ConfigError if member_ids is missing.
+    Raises ValueError on a malformed date/range, ConfigError if member_ids is missing.
     """
+    rng = split_range_text(date_str)
+    start_s, end_s = rng if rng else (date_str, date_str)
     try:
-        target_date = datetime.strptime(date_str, "%Y-%m-%d").date()
+        start_date = datetime.strptime(start_s, "%Y-%m-%d").date()
+        end_date = datetime.strptime(end_s, "%Y-%m-%d").date()
     except ValueError:
-        raise ValueError(f"Invalid date: {date_str}. Use YYYY-MM-DD.")
+        raise ValueError(
+            f"Invalid date: {date_str}. Use YYYY-MM-DD, or a range like "
+            "'YYYY-MM-DD to YYYY-MM-DD'.")
+    if start_date > end_date:
+        raise ValueError(f"Invalid range: {start_s} is after {end_s}")
+
     member_ids = config.member_ids
     if not member_ids:
         raise ConfigError("member_ids not configured — cannot look up reservation")
-    reservations = client.get_reservations(member_ids, target_date, target_date)
+    reservations = client.get_reservations(member_ids, start_date, end_date)
     if not reservations:
-        log.info("No reservation found on %s", date_str)
-        return target_date, [], 0
+        log.info("No reservation found for %s", date_str)
+        return start_date, end_date, [], 0
     cancelled = []
     for res in reservations:
         attendee_id = res.get("attendee_id")
@@ -467,4 +478,4 @@ def run_cancel(client, config, date_str):
             cancelled.append(res["label"])
         except Exception as e:
             log.error("Cancel failed for %s: %s", res["label"], e)
-    return target_date, cancelled, len(reservations)
+    return start_date, end_date, cancelled, len(reservations)

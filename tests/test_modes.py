@@ -272,7 +272,51 @@ def test_run_cancel_missing_member_ids_raises_config_error():
 
 def test_run_cancel_cancels_found_reservations():
     c = FakeClient(reservations=[{"attendee_id": "A1", "label": "Mon Aug 10"}])
-    td, cancelled, found = run_cancel(c, Config.from_dict({"member_ids": [1]}), "2026-08-10")
+    start, end, cancelled, found = run_cancel(c, Config.from_dict({"member_ids": [1]}), "2026-08-10")
+    assert start == end == date(2026, 8, 10)
     assert cancelled == ["Mon Aug 10"]
     assert found == 1
     assert c.cancelled == ["A1"]
+    assert c.reservation_calls == [(date(2026, 8, 10), date(2026, 8, 10))]
+
+
+def test_run_cancel_range_cancels_across_multiple_days():
+    c = FakeClient(reservations=[
+        {"attendee_id": "A1", "label": "Mon Aug 10"},
+        {"attendee_id": "A2", "label": "Fri Aug 14"},
+    ])
+    start, end, cancelled, found = run_cancel(
+        c, Config.from_dict({"member_ids": [1]}), "2026-08-10 to 2026-08-14")
+    assert (start, end) == (date(2026, 8, 10), date(2026, 8, 14))
+    assert cancelled == ["Mon Aug 10", "Fri Aug 14"]
+    assert found == 2
+    assert c.cancelled == ["A1", "A2"]
+    assert c.reservation_calls == [(date(2026, 8, 10), date(2026, 8, 14))]
+
+
+def test_run_cancel_range_dotdot_separator():
+    c = FakeClient(reservations=[])
+    start, end, cancelled, found = run_cancel(
+        c, Config.from_dict({"member_ids": [1]}), "2026-08-10..2026-08-14")
+    assert (start, end) == (date(2026, 8, 10), date(2026, 8, 14))
+    assert cancelled == [] and found == 0
+
+
+def test_run_cancel_range_single_day_same_as_bare_date():
+    c = FakeClient(reservations=[{"attendee_id": "A1", "label": "Mon Aug 10"}])
+    start, end, cancelled, found = run_cancel(
+        c, Config.from_dict({"member_ids": [1]}), "2026-08-10 to 2026-08-10")
+    assert start == end == date(2026, 8, 10)
+    assert cancelled == ["Mon Aug 10"]
+
+
+def test_run_cancel_range_reversed_raises_value_error():
+    with pytest.raises(ValueError):
+        run_cancel(FakeClient(), Config.from_dict({"member_ids": [1]}),
+                   "2026-08-14 to 2026-08-10")
+
+
+def test_run_cancel_range_bad_side_raises_value_error():
+    with pytest.raises(ValueError):
+        run_cancel(FakeClient(), Config.from_dict({"member_ids": [1]}),
+                   "2026-08-10 to not-a-date")
