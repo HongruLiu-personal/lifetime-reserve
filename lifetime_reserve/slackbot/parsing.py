@@ -44,9 +44,15 @@ DAY_MONTH_RE = re.compile(
 NUMERIC_DATE_RE = re.compile(r"\b(\d{1,2})[/-](\d{1,2})(?:[/-](\d{2,4}))?\b")
 
 
+# Signature some Slack clients append on its own line, e.g. "*Sent using* Claude".
+SIGNATURE_RE = re.compile(r"\n\s*\*?Sent using\*?\b.*$", re.IGNORECASE | re.DOTALL)
+
+
 def strip_mention(text: str) -> str:
-    """Remove a leading <@USERID> mention from app_mention text."""
-    return re.sub(r"^\s*<@[A-Z0-9]+>\s*", "", text)
+    """Remove a leading <@USERID> mention (with optional |label) and any client-appended
+    signature line from app_mention text."""
+    text = SIGNATURE_RE.sub("", text)
+    return re.sub(r"^\s*<@[A-Z0-9]+(?:\|[^>]*)?>\s*", "", text)
 
 
 def _infer_year(month, day, today):

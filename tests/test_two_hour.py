@@ -521,3 +521,13 @@ def test_slack_2h_through_mention_and_cli_parser():
     args, _, _ = build_command("<@U1> reserve 2026-12-06 2h verbose")
     ns = cli.parse_args(args + ["--no-notify"])
     assert ns.date == "2026-12-06" and ns.two_hour
+
+
+def test_slack_signature_line_is_ignored():
+    """Live finding: messages sent via the Claude Slack integration end with a
+    '*Sent using* Claude' line, which used to break parsing."""
+    from lifetime_reserve.slackbot.events import build_command
+    assert build_command("<@U1> reserve 2h\n*Sent using* Claude")[1].startswith("`2h` needs a date")
+    args, _, _ = build_command("<@U1> reserve 2026-12-06 2h\n*Sent using* Claude")
+    assert args == ["--date", "2026-12-06", "--two-hour"]
+    assert build_command("<@U1> list\n*Sent using* Claude")[0] == ["--list"]
