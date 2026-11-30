@@ -157,3 +157,17 @@ def test_cancel_attendee_http_error_includes_body():
     with pytest.raises(requests.HTTPError) as ei:
         c.cancel_attendee("A1")
     assert "cannot cancel" in str(ei.value)
+
+
+# ── warm ─────────────────────────────────────────────────────────────────────
+
+def test_warm_issues_a_search():
+    c = make_client()
+    c.warm("36", "Pickleball: Indoor", date(2026, 12, 8), 60)
+    assert len(c.session.calls) == 1 and c.session.calls[0][0] == "GET"
+
+
+def test_warm_never_raises():
+    s = FakeSession().queue("GET", lambda: (_ for _ in ()).throw(requests.ConnectionError("x")))
+    c = LifetimeClient(session=s)
+    c.warm("36", "Pickleball: Indoor", date(2026, 12, 8), 60)   # no exception

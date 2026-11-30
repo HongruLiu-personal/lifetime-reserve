@@ -93,6 +93,13 @@ class FakeClient:
         self._search = list(search_results or [])
         self._book = list(book_results or [])
         self._reserved = reserved or (set(), [])
+        if reservations is None and reserved:
+            # Shorthand: derive get_reservations() rows from the (dates, labels) pair,
+            # one 60-min reservation per date, so callers using either API agree.
+            dates, labels = reserved
+            reservations = [{"date_str": d, "label": labels[i] if i < len(labels) else d,
+                             "attendee_id": f"ATT-{d}", "member_id": None, "minutes": 60}
+                            for i, d in enumerate(sorted(dates))]
         self._reservations = reservations or []
         self.search_calls = []        # target_date per call
         self.book_calls = []          # (resource_id, start) per call
@@ -117,6 +124,7 @@ class FakeClient:
         return self._next(self._book, lambda: {"regId": "R", "regStatus": "completed"})
 
     def reserved_dates_and_labels(self, member_ids, start_date, end_date):
+        self.reservation_calls.append((start_date, end_date))
         return self._reserved
 
     def get_reservations(self, member_ids, start_date, end_date):

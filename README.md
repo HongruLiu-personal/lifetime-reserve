@@ -25,7 +25,10 @@ Copy `config.json` and fill in your credentials (see [Configuration](#configurat
 .venv/bin/python reserve.py --cancel 2026-08-03                    # cancel the reservation on a date
 .venv/bin/python reserve.py --cancel "2026-08-03 to 2026-08-10"     # cancel reservations across a date range (or "..")
 .venv/bin/python reserve.py --list                                # list current upcoming reservations
+.venv/bin/python reserve.py --date 2026-12-05 --two-hour           # book 7–9 AM across both accounts
 ```
+
+On Slack: `reserve sat 2h` books the two-hour window; without `2h` it books one hour.
 
 ## Configuration
 
@@ -43,6 +46,8 @@ Edit `config.json`:
 | `member_ids` | Household member IDs for reservation lookup (find via DevTools on the Lifetime reservations page) |
 | `retry_count` | Number of retry attempts for day-8 booking (default: `15`) |
 | `retry_delay_seconds` | Seconds to wait between retries (default: `1`) |
+| `second_account` | Optional 2nd household login for the weekend two-hour booking: `{"username", "password", "member_id"}` — its own login, never the main one |
+| `two_hour` | Optional overrides: `days` (default `["Sat", "Sun"]`), `window_start` (`"7:00 AM"`), `window_minutes` (`120`), `splits` (`[[60,60],[90,30],[30,90]]`, each leg ≤ 90) |
 
 ## Auto-booking logic
 
@@ -52,7 +57,16 @@ In `--auto` mode:
 2. If day 8 fails all retries, exits. Add `--fallback` to also scan days 1–(N-1) in order, skipping already-reserved dates.
 3. Picks the first slot matching `preferred_times` and `preferred_courts` order. Never falls back to non-preferred times.
 
-Use `--wait-until 09:00:00` to log in early (eliminating the ~5s login delay) and fire the first booking attempt right at 9 AM. Schedule the job at **8:55 AM** instead of 9 AM when using this flag.
+**Weekend two hours** (needs `second_account`): when day 8 is a `two_hour.days` day, the
+window (7–9 AM) is booked as two legs — one per account — at the same time. Pairs rank
+same court first, then court preference, then split (60+60 > 90+30 > 30+90). Only one day
+per weekend gets two hours: Sunday books its usual hour when Saturday already has two.
+If one leg is lost for good the other is kept (plus a normal hour on the other account
+if the kept leg is only 30 min); if neither lands, the normal one-hour booking runs.
+
+Use `--wait-until 09:00:00` to log in early (eliminating the ~5s login delay) and fire the first booking attempt right at 9 AM. Everything else that can happen early does:
+the reservation lookup, the weekend decision, the 2nd login, and a connection warm-up 2 s
+before the target, so 9 AM starts straight at the search. Schedule the job at **8:55 AM** instead of 9 AM when using this flag.
 
 ## Scheduling
 

@@ -10,6 +10,8 @@ is inherently tty-bound.)
 import logging
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 
 import requests
@@ -17,7 +19,8 @@ import requests
 from lifetime_reserve.config import ConfigError
 from lifetime_reserve.daterange import split_range_text
 from lifetime_reserve.slots import (
-    collect_slots, to_api_time, auto_pick, pick_by_time, fmt_slots, rank_slots)
+    collect_slots, to_api_time, auto_pick, pick_by_time, fmt_slots, rank_slots,
+    window_combos, rank_pairs, complement_candidates, leg_key)
 
 log = logging.getLogger(__name__)
 
@@ -192,7 +195,285 @@ def run_slot(client, config, slot_datetime_str):
     return dt, booked, reason
 
 
-def run_auto(client, config, fallback=False):
+# ── Weekend two-hour booking ───────────────────────────────────────────────────
+
+WEEKDAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+ACCOUNTS = ("main", "2nd")      # leg 1 books on the main login, leg 2 on the second
+
+
+def is_two_hour_day(config, day):
+    """True when `day`'s weekday is one of `two_hour.days` (and a 2nd account exists)."""
+    if not config.has_second_account:
+        return False
+    days = {d.strip().lower()[:3] for d in config.two_hour_settings()["days"]}
+    return WEEKDAYS[day.weekday()] in days
+
+
+def decide_mode(config, day8, reservations, reserved_dates):
+    """Pick the day-8 mode before 9 AM: already_reserved | one_hour | two_hour.
+
+    Only one day per weekend gets two hours, earliest first: walking back over the
+    consecutive two-hour days before day 8 (Sat when day 8 is Sun), if any already
+    holds the full window, day 8 only needs its usual hour. Every day keeps ≥ 1 hour.
+    """
+    if day8.strftime("%Y-%m-%d") in reserved_dates:
+        return "already_reserved"
+    if not is_two_hour_day(config, day8):
+        return "one_hour"
+    window = config.two_hour_settings()["window_minutes"]
+    prev = day8 - timedelta(days=1)
+    while is_two_hour_day(config, prev):
+        prev_str = prev.strftime("%Y-%m-%d")
+        minutes = sum(r.get("minutes") or 0 for r in reservations if r["date_str"] == prev_str)
+        if minutes >= window:
+            log.info("%s already has %d min — %s gets the usual hour",
+                     prev.strftime("%a %Y-%m-%d"), minutes, day8.strftime("%a %Y-%m-%d"))
+            return "one_hour"
+        prev -= timedelta(days=1)
+    return "two_hour"
+
+
+@dataclass
+class AutoPlan:
+    """Everything `run_auto` needs that is knowable before 9 AM.
+
+    Built by `prepare_auto` while the CLI is still waiting for --wait-until, so the
+    reservation lookup (~0.6–1.4 s) and the weekend decision are off the 9 AM critical
+    path.
+    """
+    today: date
+    reserved_dates: set = field(default_factory=set)
+    reservation_labels: list = field(default_factory=list)
+    reservations: list = field(default_factory=list)
+    mode: str = "one_hour"      # already_reserved | one_hour | two_hour
+
+
+def prepare_auto(client, config, today=None):
+    """Pre-9 AM work for --auto: look up existing reservations and decide the mode."""
+    today = today or date.today()
+    day8 = today + timedelta(days=config.days_ahead)
+    member_ids = config.member_ids
+    reservations = []
+    if member_ids:
+        reservations = client.get_reservations(
+            member_ids, today + timedelta(days=1), day8)
+    else:
+        log.warning("member_ids not in config — skipping reservation check")
+    reserved_dates = {r["date_str"] for r in reservations}
+    if member_ids:
+        log.info("Already reserved dates: %s", sorted(reserved_dates) or "none")
+    mode = decide_mode(config, day8, reservations, reserved_dates)
+    log.info("Plan for %s: %s", day8.strftime("%A %Y-%m-%d"), mode)
+    return AutoPlan(today=today, reserved_dates=reserved_dates,
+                    reservation_labels=[r["label"] for r in reservations],
+                    reservations=reservations, mode=mode)
+
+
+def _call(fn):
+    try:
+        return fn(), None
+    except Exception as e:      # noqa: BLE001 — every failure is reported per-task
+        return None, e
+
+
+def _parallel(fns):
+    """Run {key: zero-arg callable} concurrently → {key: (result, exception)}.
+
+    Each LifetimeClient (and its requests.Session) is used by exactly one task at a
+    time — callers must not hand the same client to two tasks.
+    """
+    if len(fns) == 1:
+        (k, fn), = fns.items()
+        return {k: _call(fn)}
+    with ThreadPoolExecutor(max_workers=len(fns)) as ex:
+        futures = {k: ex.submit(_call, fn) for k, fn in fns.items()}
+        return {k: f.result() for k, f in futures.items()}
+
+
+def search_durations(clients, config, target_date, durations):
+    """Search several booking durations at once → {minutes: slots}. A failed search
+    yields [] for that duration. Durations are spread across the clients; when there
+    are more durations than clients, a client runs its share back to back."""
+    durations = list(durations)
+    by_client = {}
+    for i, d in enumerate(durations):
+        by_client.setdefault(i % len(clients), []).append(d)
+
+    def run(ci):
+        out = {}
+        for d in by_client[ci]:
+            try:
+                out[d] = collect_slots(
+                    clients[ci].search_courts(config.club_id, config.sport, target_date, d))
+            except Exception as e:
+                log.error("Search (%d min) failed: %s", d, e)
+                out[d] = []
+        return out
+
+    merged = {}
+    for result, _ in _parallel({ci: (lambda ci=ci: run(ci)) for ci in by_client}).values():
+        merged.update(result or {})
+    return merged
+
+
+def _is_lost(err):
+    """A 4xx means the slot is gone for good (or this booking is refused) — never retry it."""
+    resp = getattr(err, "response", None)
+    status = getattr(resp, "status_code", None)
+    return isinstance(err, requests.HTTPError) and status is not None and status < 500
+
+
+def _fmt_leg(slot, minutes):
+    return f"{slot['time']} {slot.get('resourceName', '')} ({minutes} min)"
+
+
+def _next_target(held, target, slots_by_duration, combos, courts, lost):
+    """The legs to book next after a lost race, or None when nothing is left."""
+    if held[0] or held[1]:
+        h = 0 if held[0] else 1
+        o = 1 - h
+        slot, minutes = target[o]
+        cands = complement_candidates(slots_by_duration.get(minutes, []), slot["time"],
+                                      minutes, held[h]["slot"].get("resourceName"),
+                                      courts, lost)
+        if not cands:
+            return None
+        nxt = list(target)
+        nxt[o] = (cands[0], minutes)
+        return nxt
+    pairs = rank_pairs(slots_by_duration, combos, courts, exclude=lost)
+    return pairs[0]["legs"] if pairs else None
+
+
+def book_two_hour(client_a, client_b, config, target_date, slots_by_duration,
+                  search_clients=None):
+    """Book the two-hour window as two legs, one per account, concurrently.
+
+    Returns {"status": both | one | none | no_pair, "legs": [leg|None, leg|None],
+    "slots_by_duration": freshest search results}. A leg is {"slot", "minutes",
+    "account"}. Per-leg retry rules match run_auto: 4xx → that leg is lost, re-search
+    and take the next option with no backoff; 5xx/network → same legs after
+    retry_delay_seconds. Once one leg is held, only its complement (fixed time, any
+    court — the held court first) is retried, so a held leg is never released.
+    """
+    th = config.two_hour_settings()
+    combos = window_combos(th["window_start"], th["window_minutes"], th["splits"])
+    courts = config.preferred_courts
+    clients = (client_a, client_b)
+    search_clients = search_clients or clients
+    pairs = rank_pairs(slots_by_duration, combos, courts)
+    if not pairs:
+        log.info("No two-hour pair available on %s", target_date)
+        return {"status": "no_pair", "legs": [None, None],
+                "slots_by_duration": slots_by_duration}
+
+    target = pairs[0]["legs"]
+    held = [None, None]
+    lost = set()
+    for attempt in range(1, config.retry_count + 1):
+        todo = [i for i in (0, 1) if held[i] is None]
+        for i in todo:
+            log.info("Two-hour leg %d (%s): booking %s (attempt %d/%d) ...",
+                     i + 1, ACCOUNTS[i], _fmt_leg(*target[i]), attempt, config.retry_count)
+        outcomes = _parallel({
+            i: (lambda i=i: clients[i].book_court(
+                target[i][0]["resourceId"], target[i][0]["start"], target[i][1]))
+            for i in todo})
+        any_lost = False
+        for i in todo:
+            booking, err = outcomes[i]
+            slot, minutes = target[i]
+            if err is None:
+                held[i] = {"slot": slot, "minutes": minutes, "account": ACCOUNTS[i]}
+                log.info("Leg %d confirmed: regId=%s, %s", i + 1,
+                         booking.get("regId"), _fmt_leg(slot, minutes))
+            else:
+                log.error("Leg %d (%s) failed: %s", i + 1, ACCOUNTS[i], err)
+                if _is_lost(err):
+                    lost.add(leg_key(slot, minutes))
+                    any_lost = True
+        if held[0] and held[1]:
+            break
+        if attempt == config.retry_count:
+            break
+        if any_lost:
+            if held[0] or held[1]:
+                needed = {target[0 if held[1] else 1][1]}
+            else:
+                needed = {m for combo in combos for _, m in combo}
+            log.info("Leg lost — re-searching %s ...", sorted(needed))
+            slots_by_duration = {**slots_by_duration,
+                                 **search_durations(search_clients, config, target_date,
+                                                    needed)}
+            target = _next_target(held, target, slots_by_duration, combos, courts, lost)
+            if target is None:
+                log.info("No two-hour option left after re-search")
+                break
+        else:
+            log.info("Server error — retrying the same leg(s) in %ds ...",
+                     config.retry_delay_seconds)
+            time.sleep(config.retry_delay_seconds)
+
+    status = "both" if held[0] and held[1] else "one" if held[0] or held[1] else "none"
+    return {"status": status, "legs": held, "slots_by_duration": slots_by_duration}
+
+
+def run_two_hour_day(client_a, client_b, config, target_date, slots_by_duration=None,
+                     search_clients=None):
+    """Search (all needed durations at once) and book the two-hour window on one day.
+
+    Adds the ≥ 1 h rule: if only a sub-hour leg landed, the account without a booking
+    books a normal hour ("topup"). Returns book_two_hour's dict plus "topup".
+    """
+    th = config.two_hour_settings()
+    combos = window_combos(th["window_start"], th["window_minutes"], th["splits"])
+    # One session per duration so every search runs at once (the CLI passes a third,
+    # cloned session for the 30-min search); falls back to the two booking clients.
+    search_clients = search_clients or (client_a, client_b)
+    if slots_by_duration is None:
+        durations = sorted({m for combo in combos for _, m in combo} | {config.duration},
+                           key=lambda m: m != config.duration)   # 1 h search first
+        log.info("Searching %s for two hours (%s min) ...",
+                 target_date.strftime("%A %Y-%m-%d"), "/".join(map(str, durations)))
+        slots_by_duration = search_durations(search_clients, config, target_date,
+                                             durations)
+        if slots_by_duration.get(config.duration):
+            log.info("Available (%d min): %s", config.duration,
+                     fmt_slots(slots_by_duration[config.duration]))
+
+    result = book_two_hour(client_a, client_b, config, target_date, slots_by_duration,
+                           search_clients=search_clients)
+    result["topup"] = None
+    if result["status"] == "one":
+        h = 0 if result["legs"][0] else 1
+        if result["legs"][h]["minutes"] < 60:
+            o = 1 - h
+            other = (client_a, client_b)[o]
+            log.info("Only a %d-min leg held — %s account books a normal hour ...",
+                     result["legs"][h]["minutes"], ACCOUNTS[o])
+            try:
+                slots = collect_slots(other.search_courts(
+                    config.club_id, config.sport, target_date, config.duration))
+            except Exception as e:
+                log.error("Top-up search failed: %s", e)
+                slots = []
+            slot, reason = _book_best_available(other, config, target_date, slots)
+            if slot is not None:
+                result["topup"] = {"slot": slot, "minutes": config.duration,
+                                   "account": ACCOUNTS[o]}
+            else:
+                log.info("Top-up failed — %s", reason)
+    return result
+
+
+def run_auto(client, config, fallback=False, plan=None, client_b=None, search_clients=None):
+    """Book day 8 (then optionally days 1–7). `plan` comes from `prepare_auto`; the CLI
+    builds it before --wait-until so 9 AM starts straight at the search. Built here when
+    omitted (direct callers / tests).
+
+    On a two-hour day (`plan.mode == "two_hour"`, needs the logged-in `client_b`) the
+    window is booked across both accounts first; if no leg lands, the usual one-hour
+    booking runs on `client` from the same search results."""
     club_id = config.club_id
     sport = config.sport
     duration = config.duration
@@ -202,20 +483,12 @@ def run_auto(client, config, fallback=False):
     retry_count = config.retry_count
     retry_delay = config.retry_delay_seconds
 
-    today = date.today()
-    member_ids = config.member_ids
-    reserved_dates = set()
-    reservation_labels = []
-
-    if member_ids:
-        reserved_dates, reservation_labels = client.reserved_dates_and_labels(
-            member_ids,
-            today + timedelta(days=1),
-            today + timedelta(days=days_ahead),
-        )
-        log.info("Already reserved dates: %s", sorted(reserved_dates) or "none")
-    else:
-        log.warning("member_ids not in config — skipping reservation check")
+    if plan is None:
+        plan = prepare_auto(client, config)
+    today = plan.today
+    reserved_dates = plan.reserved_dates
+    reservation_labels = plan.reservation_labels
+    two_hour = None
 
     def try_date(target_date):
         """Search and book a single date. Returns the booked slot dict, or None if skipped/no slot."""
@@ -248,15 +521,36 @@ def run_auto(client, config, fallback=False):
     if day8_str in reserved_dates:
         log.info("Day %d (%s) already reserved — skipping booking attempt", days_ahead, day8_str)
         return {"status": "already_reserved", "target_date": day8, "booked_slot": None,
-                "day8_slots": [], "reservation_labels": reservation_labels}
+                "day8_slots": [], "reservation_labels": reservation_labels,
+                "two_hour": two_hour}
 
-    log.info("Searching %s ...", day8.strftime("%A %Y-%m-%d"))
-    try:
-        result = client.search_courts(club_id, sport, day8, duration)
-        day8_slots = collect_slots(result)
-    except Exception as e:
-        log.error("Search failed for %s: %s", day8_str, e)
-        day8_slots = []
+    prefetched = None
+    if plan.mode == "two_hour":
+        if client_b is None:
+            log.warning("Two-hour day but the 2nd account is not logged in — booking one hour")
+        else:
+            two_hour = run_two_hour_day(client, client_b, config, day8,
+                                        search_clients=search_clients)
+            if two_hour["status"] in ("both", "one"):
+                return {"status": "booked_two_hour" if two_hour["status"] == "both"
+                        else "booked_partial",
+                        "target_date": day8, "booked_slot": None,
+                        "day8_slots": two_hour["slots_by_duration"].get(duration, []),
+                        "reservation_labels": reservation_labels, "two_hour": two_hour}
+            prefetched = two_hour["slots_by_duration"].get(duration, [])
+            log.info("No two-hour leg booked (%s) — falling back to one hour",
+                     two_hour["status"])
+
+    if prefetched is not None:
+        day8_slots = prefetched        # already searched — no second round trip
+    else:
+        log.info("Searching %s ...", day8.strftime("%A %Y-%m-%d"))
+        try:
+            result = client.search_courts(club_id, sport, day8, duration)
+            day8_slots = collect_slots(result)
+        except Exception as e:
+            log.error("Search failed for %s: %s", day8_str, e)
+            day8_slots = []
 
     slot = None
     slot_picked_initially = False
@@ -329,7 +623,8 @@ def run_auto(client, config, fallback=False):
 
     if booked_slot is not None:
         return {"status": "booked", "target_date": booked_date, "booked_slot": booked_slot,
-                "day8_slots": day8_slots, "reservation_labels": reservation_labels}
+                "day8_slots": day8_slots, "reservation_labels": reservation_labels,
+                "two_hour": two_hour}
 
     # Determine day-8 failure reason (used in report if no fallback booking either)
     if not day8_slots:
@@ -343,7 +638,8 @@ def run_auto(client, config, fallback=False):
         log.info("No booking on day %d — fallback scan disabled (use --fallback to scan days 1–%d)",
                  days_ahead, days_ahead - 1)
         return {"status": day8_status, "target_date": day8, "booked_slot": None,
-                "day8_slots": day8_slots, "reservation_labels": reservation_labels}
+                "day8_slots": day8_slots, "reservation_labels": reservation_labels,
+                "two_hour": two_hour}
 
     # Priority 2: scan days 1–7 once (no retry)
     log.info("No booking on day %d — scanning days 1–%d ...", days_ahead, days_ahead - 1)
@@ -353,13 +649,15 @@ def run_auto(client, config, fallback=False):
             booked = try_date(target)
             if booked is not None:
                 return {"status": "booked", "target_date": target, "booked_slot": booked,
-                        "day8_slots": day8_slots, "reservation_labels": reservation_labels}
+                        "day8_slots": day8_slots, "reservation_labels": reservation_labels,
+                "two_hour": two_hour}
         except Exception as e:
             log.error("Error trying %s: %s — skipping", target.strftime("%Y-%m-%d"), e)
 
     log.info("No preferred slots found on any day (1–%d).", days_ahead)
     return {"status": day8_status, "target_date": day8, "booked_slot": None,
-            "day8_slots": day8_slots, "reservation_labels": reservation_labels}
+            "day8_slots": day8_slots, "reservation_labels": reservation_labels,
+                "two_hour": two_hour}
 
 
 def run_dry_run(client, config):
@@ -408,6 +706,20 @@ def run_dry_run(client, config):
             log.info("%s: no preferred time available", label)
             log.info("  All available: %s", all_times)
 
+        if is_two_hour_day(config, target_date):
+            th = config.two_hour_settings()
+            combos = window_combos(th["window_start"], th["window_minutes"], th["splits"])
+            others = {m for combo in combos for _, m in combo} - {duration}
+            by_duration = {duration: slots,
+                           **search_durations((client,), config, target_date, others)}
+            pairs = rank_pairs(by_duration, combos, preferred_courts)
+            if pairs:
+                legs = pairs[0]["legs"]
+                log.info("%s: two-hour day — would book %s (main) + %s (2nd)", label,
+                         _fmt_leg(*legs[0]), _fmt_leg(*legs[1]))
+            else:
+                log.info("%s: two-hour day — no two-hour pair available", label)
+
 
 def run_date(client, config, date_str):
     """Search a specific date and book best preferred slot.
@@ -439,10 +751,44 @@ def run_date(client, config, date_str):
     return target_date, booked, reason, slots
 
 
-def run_cancel(client, config, date_str):
+def run_date_two_hour(client, client_b, config, date_str):
+    """`--date D --two-hour`: book the two-hour window on D across both accounts,
+    falling back to one hour on the main account. Returns a run_auto-shaped dict
+    (status, target_date, booked_slot, day8_slots, two_hour) plus "reason"."""
+    try:
+        target_date = datetime.strptime(date_str, "%Y-%m-%d").date()
+    except ValueError:
+        raise ValueError(f"Invalid date: {date_str}. Use YYYY-MM-DD.")
+    if not config.has_second_account:
+        raise ConfigError("--two-hour needs second_account in config.json")
+    if client_b is None:
+        raise RuntimeError("2nd account login failed — cannot book two hours")
+
+    two_hour = run_two_hour_day(client, client_b, config, target_date)
+    slots = two_hour["slots_by_duration"].get(config.duration, [])
+    if two_hour["status"] in ("both", "one"):
+        status = "booked_two_hour" if two_hour["status"] == "both" else "booked_partial"
+        return {"status": status, "target_date": target_date, "booked_slot": None,
+                "reason": None, "day8_slots": slots, "two_hour": two_hour}
+
+    log.info("No two-hour leg booked (%s) — booking one hour", two_hour["status"])
+    if not slots:
+        return {"status": "no_courts", "target_date": target_date, "booked_slot": None,
+                "reason": "no courts available", "day8_slots": [], "two_hour": two_hour}
+    booked, reason = _book_best_available(client, config, target_date, slots)
+    return {"status": "booked" if booked else "booking_failed", "target_date": target_date,
+            "booked_slot": booked, "reason": reason, "day8_slots": slots,
+            "two_hour": two_hour}
+
+
+def run_cancel(client, config, date_str, get_client_b=None):
     """Cancel reservation(s) on a date, or across a range ("YYYY-MM-DD to YYYY-MM-DD" /
     "YYYY-MM-DD..YYYY-MM-DD"). Returns (start_date, end_date, cancelled_labels, found_count)
     — start_date == end_date for an ordinary single-date cancel.
+
+    A reservation held by the 2nd account's member is cancelled with that account's
+    login (`get_client_b()` — lazily logs in, may return None), falling back to the main
+    login if that fails; everything else uses the main login.
 
     Raises ValueError on a malformed date/range, ConfigError if member_ids is missing.
     """
@@ -466,16 +812,38 @@ def run_cancel(client, config, date_str):
         log.info("No reservation found for %s", date_str)
         return start_date, end_date, [], 0
     cancelled = []
+    second_view = None     # the 2nd login's own listing, fetched once if needed
     for res in reservations:
         attendee_id = res.get("attendee_id")
+        owners = [client]
+        if (get_client_b is not None and res.get("member_id") is not None
+                and str(res.get("member_id")) == str(config.second_member_id)):
+            # Each login only gets cancel links for its OWN reservations (the main
+            # login sees the 2nd member's booking with empty registeredMembers), so
+            # take the attendee id from the 2nd login's view, matched by reg_id.
+            client_b = get_client_b()
+            if client_b is not None:
+                if second_view is None:
+                    try:
+                        second_view = {r.get("reg_id"): r for r in
+                                       client_b.get_reservations(member_ids, start_date, end_date)}
+                    except Exception as e:
+                        log.error("2nd account reservation lookup failed: %s", e)
+                        second_view = {}
+                own = second_view.get(res.get("reg_id")) or {}
+                attendee_id = own.get("attendee_id") or attendee_id
+                owners = [client_b, client]
         if not attendee_id:
             log.error("Cannot cancel %s: attendee ID missing from API response", res["label"])
             continue
         log.info("Cancelling %s (attendeeId=%s) ...", res["label"], attendee_id)
-        try:
-            client.cancel_attendee(attendee_id)
-            log.info("Cancelled successfully")
-            cancelled.append(res["label"])
-        except Exception as e:
-            log.error("Cancel failed for %s: %s", res["label"], e)
+        for i, owner in enumerate(owners):
+            try:
+                owner.cancel_attendee(attendee_id)
+                log.info("Cancelled successfully")
+                cancelled.append(res["label"])
+                break
+            except Exception as e:
+                more = " — retrying with the main login" if i + 1 < len(owners) else ""
+                log.error("Cancel failed for %s: %s%s", res["label"], e, more)
     return start_date, end_date, cancelled, len(reservations)

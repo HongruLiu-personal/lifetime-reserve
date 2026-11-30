@@ -36,6 +36,13 @@ class LifetimeClient:
         })
         return s
 
+    def clone(self):
+        """Same login, separate HTTP session/connection — for running one more request
+        concurrently. A requests.Session is not shared across threads."""
+        twin = LifetimeClient()
+        twin.token, twin.sso_id = self.token, self.sso_id
+        return twin
+
     def _auth_headers(self):
         return {"x-ltf-jwe": self.token, "x-ltf-ssoid": self.sso_id}
 
@@ -76,10 +83,29 @@ class LifetimeClient:
         resp.raise_for_status()
         return resp.json()
 
+    def warm(self, club_id, sport, target_date, duration):
+        """Re-open the pooled HTTPS connection just before a timed run.
+
+        The keep-alive connection idles out during the --wait-until sleep, which made the
+        first 9 AM search ~1.0 s instead of ~0.3 s. A throwaway search re-establishes
+        TCP+TLS on the same pool and gateway path. Never raises — a failed warm-up just
+        means the real search pays the handshake, as before.
+        """
+        try:
+            self.search_courts(club_id, sport, target_date, duration)
+        except Exception as e:
+            log.warning("Connection warm-up failed (continuing): %s", e)
+
     # ── reservations ─────────────────────────────────────────────────────────
 
     def get_reservations(self, member_ids, start_date, end_date):
-        """Return list of {date_str, reg_id, attendee_id, label} dicts sorted by date."""
+        """Return list of {date_str, reg_id, attendee_id, label, member_id, member_name,
+        minutes} dicts sorted by date.
+
+        With more than one member id (a household), each label ends in the member's name
+        so `list` shows whose reservation it is. `minutes` (end − start) lets the weekend
+        policy tell a two-hour day from a one-hour day; None when `end` is missing.
+        """
         params = [
             ("start", start_date.strftime("%-m/%-d/%Y")),
             ("end", end_date.strftime("%-m/%-d/%Y")),
@@ -113,10 +139,14 @@ class LifetimeClient:
                         break
                 if attendee_id:
                     break
+            minutes = None
             try:
                 dt = datetime.fromisoformat(start[:19])
                 date_label = dt.strftime("%a %b %-d")
                 time_label = dt.strftime("%-I:%M %p")
+                end = item.get("end") or ""
+                if end:
+                    minutes = int((datetime.fromisoformat(end[:19]) - dt).total_seconds() // 60)
             except Exception:
                 date_label = start[:10]
                 time_label = ""
@@ -125,8 +155,13 @@ class LifetimeClient:
                 raw_loc = raw_loc.split(" | ")[-1].split(",")[0].strip()
             court = raw_loc.strip()
             label = f"{date_label} — {time_label}" + (f", {court}" if court else "")
+            member_name = item.get("memberName") or ""
+            if len(member_ids) > 1 and member_name:
+                label += f" ({member_name})"
             out.append({"date_str": start[:10], "reg_id": reg_id,
-                        "attendee_id": attendee_id, "label": label})
+                        "attendee_id": attendee_id, "label": label,
+                        "member_id": item.get("memberId"), "member_name": member_name,
+                        "minutes": minutes})
         return out
 
     def reserved_dates_and_labels(self, member_ids, start_date, end_date):

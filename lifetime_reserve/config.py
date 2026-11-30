@@ -19,6 +19,17 @@ CONFIG_FILE = BASE_DIR / "config.json"
 LOG_DIR = BASE_DIR / "logs"
 
 REQUIRED = ["username", "password", "club_id", "sport", "duration", "days_ahead"]
+SECOND_ACCOUNT_REQUIRED = ["username", "password", "member_id"]
+
+# Weekend two-hour booking defaults (`two_hour` in config.json overrides any key).
+# `splits` is ordered by preference: it is the last tiebreak after same-court and court
+# preference, and 60+60 comes first so a lone surviving leg is still a full hour.
+TWO_HOUR_DEFAULTS = {
+    "days": ["Sat", "Sun"],
+    "window_start": "7:00 AM",
+    "window_minutes": 120,
+    "splits": [[60, 60], [90, 30], [30, 90]],
+}
 
 
 class ConfigError(RuntimeError):
@@ -44,6 +55,21 @@ class Config:
     slack_bot_token: str = ""
     slack_channel: str = ""
     slack_signing_secret: str = ""
+    # Optional household profile with its own login, used for the weekend two-hour
+    # booking: {"username", "password", "member_id"}. Feature is off when absent.
+    second_account: dict = None
+    two_hour: dict = field(default_factory=dict)
+
+    @property
+    def has_second_account(self) -> bool:
+        return bool(self.second_account)
+
+    @property
+    def second_member_id(self):
+        return self.second_account.get("member_id") if self.second_account else None
+
+    def two_hour_settings(self) -> dict:
+        return {**TWO_HOUR_DEFAULTS, **(self.two_hour or {})}
 
     @classmethod
     def from_dict(cls, d: dict) -> "Config":
@@ -61,6 +87,23 @@ def validate_config(data: dict) -> None:
     missing = [k for k in REQUIRED if k not in data]
     if missing:
         raise ConfigError(f"Missing required config keys: {', '.join(missing)}")
+    second = data.get("second_account")
+    if second is not None:
+        if not isinstance(second, dict):
+            raise ConfigError("second_account must be an object")
+        missing = [k for k in SECOND_ACCOUNT_REQUIRED if not second.get(k)]
+        if missing:
+            raise ConfigError(f"Missing second_account keys: {', '.join(missing)}")
+    two_hour = data.get("two_hour")
+    if two_hour is not None:
+        if not isinstance(two_hour, dict):
+            raise ConfigError("two_hour must be an object")
+        total = two_hour.get("window_minutes", TWO_HOUR_DEFAULTS["window_minutes"])
+        for split in two_hour.get("splits", TWO_HOUR_DEFAULTS["splits"]):
+            if len(split) != 2 or sum(split) != total or max(split) > 90:
+                raise ConfigError(
+                    f"two_hour split {split} must be two legs summing to {total} min, "
+                    "each at most 90 (Lifetime's per-booking limit)")
 
 
 def load_config(path=CONFIG_FILE) -> Config:

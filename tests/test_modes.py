@@ -160,6 +160,35 @@ def test_auto_4xx_then_no_slot_is_booking_failed():
 
 # ── run_auto: skip / empty / no-preferred ────────────────────────────────────
 
+def test_prepare_auto_looks_up_reservations_once():
+    c = FakeClient(reserved=({"2026-12-05"}, ["Sat Dec 5 — 7:00 AM"]))
+    plan = modes.prepare_auto(c, cfg(member_ids=[1]))
+    assert plan.reserved_dates == {"2026-12-05"}
+    assert plan.reservation_labels == ["Sat Dec 5 — 7:00 AM"]
+    assert len(c.reservation_calls) == 1
+
+
+def test_auto_with_plan_does_no_lookup_at_9am():
+    """The pre-9 plan carries the reservation lookup — run_auto must not repeat it."""
+    c = FakeClient(reserved=({DAY8.strftime("%Y-%m-%d")}, ["existing"]),
+                   search_results=[search_envelope([make_slot("7:00 AM", "Court 3", "RA")])],
+                   book_results=[BOOKING])
+    plan = modes.AutoPlan(today=date.today())          # nothing reserved
+    res = run_auto(c, cfg(member_ids=[1]), plan=plan)
+    assert res["status"] == "booked"
+    assert c.reservation_calls == []
+
+
+def test_auto_respects_plan_reserved_dates():
+    c = FakeClient()
+    plan = modes.AutoPlan(today=date.today(), reserved_dates={DAY8.strftime("%Y-%m-%d")},
+                          reservation_labels=["existing"])
+    res = run_auto(c, cfg(member_ids=[1]), plan=plan)
+    assert res["status"] == "already_reserved"
+    assert res["reservation_labels"] == ["existing"]
+    assert c.search_calls == [] and c.reservation_calls == []
+
+
 def test_auto_already_reserved_skips_booking():
     c = FakeClient(reserved=({DAY8.strftime("%Y-%m-%d")}, ["existing"]))
     res = run_auto(c, cfg(member_ids=[1]))

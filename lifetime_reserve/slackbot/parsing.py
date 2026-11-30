@@ -133,7 +133,8 @@ def parse_date_token(text):
 def parse_command_text(text):
     """Parse Slack command text into (args, label, verbose).
 
-    Append 'verbose' to the command to see full log output.
+    Append 'verbose' to the command to see full log output, or '2h' (with a date) to
+    book the two-hour window across both accounts instead of one hour.
     Date can be YYYY-MM-DD, a weekday name, a month/day (`Nov 27`, `11/27`), or
     `today`/`tomorrow` — see `parse_date_token`.
     Returns (None, error_message, False) on parse failure.
@@ -141,8 +142,13 @@ def parse_command_text(text):
     text = text.strip()
     verbose = bool(re.search(r"\bverbose\b", text, re.IGNORECASE))
     text = re.sub(r"\bverbose\b", "", text, flags=re.IGNORECASE).strip()
+    two_hour = bool(re.search(r"\b2h\b", text, re.IGNORECASE))
+    text = re.sub(r"\b2h\b", "", text, flags=re.IGNORECASE).strip()
 
     if not text:
+        if two_hour:
+            return None, ("`2h` needs a date — e.g. `reserve sat 2h` or "
+                          "`reserve 2026-12-06 2h`"), False
         return ["--auto"], "Auto-reserve (day 8)", verbose
 
     target_date = parse_date_token(text)
@@ -159,14 +165,19 @@ def parse_command_text(text):
         except ValueError:
             pass
 
+    if two_hour and date_str and time_str:
+        return None, ("`2h` books the fixed two-hour window — give just the date, e.g. "
+                      f"`reserve {date_label.split()[0].lower()} 2h`"), False
+    if two_hour and date_str:
+        return ["--date", date_str, "--two-hour"], f"Book 2 h on {date_label}", verbose
     if date_str and time_str:
         return ["--slot", f"{date_str} {time_str}"], f"Book {date_label} at {time_str}", verbose
     if date_str:
         return ["--date", date_str], f"Book best slot on {date_label}", verbose
     return None, (
         f'Could not parse: `{text}`\n'
-        "Usage (@mention me or DM me): `reserve`, `reserve <date>`, or "
-        "`reserve <date> HH:MM`\n"
+        "Usage (@mention me or DM me): `reserve`, `reserve <date>`, "
+        "`reserve <date> HH:MM`, or `reserve <date> 2h` (two hours, both accounts)\n"
         "Date can be `YYYY-MM-DD`, a weekday name (`Mon`, `Tuesday`, ...), a month/day "
         "(`Nov 27`, `11/27`), or `today`/`tomorrow`"
     ), False

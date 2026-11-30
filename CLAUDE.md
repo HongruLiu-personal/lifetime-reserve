@@ -14,6 +14,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 .venv/bin/python reserve.py --cancel 2026-08-03                # cancel the reservation on a date
 .venv/bin/python reserve.py --cancel "2026-08-03 to 2026-08-10" # cancel reservations across a date range (or "..")
 .venv/bin/python reserve.py --list                            # list current upcoming reservations
+.venv/bin/python reserve.py --date 2026-12-05 --two-hour       # two hours (7–9 AM) across both accounts
 ```
 
 ## Running tests
@@ -39,13 +40,13 @@ reserve.py / server.py        # 2-line entry shims → lifetime_reserve.cli / .s
 lifetime_reserve/
 ├── config.py                 # typed frozen Config dataclass, load_config, ConfigError (defaults live here)
 ├── protocol.py               # <<<REPORT>>> markers (engine↔slackbot stdout contract)
-├── slots.py                  # PURE: collect_slots, rank_slots, auto_pick, pick_by_time, to_api_time, fmt_slots
+├── slots.py                  # PURE: collect_slots, rank_slots, auto_pick, ..., window_combos, rank_pairs
 ├── daterange.py              # PURE: split_range_text ("date to date" / "date..date"), shared by CLI + Slack
 ├── reports.py                # PURE: build_*_report, emit_report
 ├── notify.py                 # Slack posting: post_message/update_message (explicit channel) + notify()
 ├── api/{errors,client}.py    # LifetimeClient — session + auth + all API endpoints
-├── modes.py                  # run_auto/run_date/run_slot/run_cancel/run_dry_run/run_interactive
-├── cli.py                    # parse_args, login-retry, wait-until, dispatch, main (the only sys.exit layer)
+├── modes.py                  # prepare_auto/decide_mode (pre-9), run_auto, book_two_hour, run_date(_two_hour), run_cancel, ...
+├── cli.py                    # parse_args, Accounts (2nd login), login-retry, wait-until+warm-up, dispatch, main
 └── slackbot/
     ├── parsing.py            # PURE: parse_date_token, parse_command_text, strip_mention
     ├── logparse.py           # PURE: extract_report, extract_log_lines, truncate
@@ -62,7 +63,7 @@ Config handlers take a `LifetimeClient` + `Config`; the mode handlers raise
 **Slack transport.** The Events API (`/events`) is the sole Slack interface: threaded
 replies for channel `@mention` + DM, deployed and live in production. Commands: `reserve`
 (optionally with a date / `date HH:MM`), `cancel <date>` or `cancel <date> to <date>`,
-`list`, plus a `verbose` modifier — parsed by `parsing.parse_command_text` /
+`list`, plus `verbose` and `2h` (two-hour, needs a date) modifiers — parsed by `parsing.parse_command_text` /
 `events.build_command`. The old slash commands (`/reserve`, `/cancel`, `/list`) were
 removed in favor of the Events API.
 
@@ -89,6 +90,28 @@ single day).
 
 Every API request requires the `ocp-apim-subscription-key` header (hardcoded) plus the two auth headers from login.
 
+**Pre-9 AM work** (`cli.main` → `modes.prepare_auto`, before `--wait-until`): the reservation
+lookup (~1.3 s, used to sit on the 9 AM critical path), the weekend decision, the 2nd
+login, an extra cloned session for parallel searches, and a connection warm-up of every
+session 2 s before the target (`LifetimeClient.warm` — the idle keep-alive made the first
+9 AM search ~1.0 s instead of ~0.3 s). After 9 AM only search + book remain.
+
+**Weekend two hours** (`second_account` set; `modes.decide_mode` / `book_two_hour`):
+day 8 on a `two_hour.days` day books the window (default 7–9 AM) as two legs, leg 1 on
+the main login and leg 2 on the 2nd, **concurrently** (one thread per account; a
+`requests.Session` is never shared across threads — `clone()` makes another). All split
+durations are searched at once. Pairs rank same court → court preference → split order.
+A held leg is never released: after a 4xx only its complement (fixed time, any court,
+held court first) is retried. One leg only → keep it, book nothing else, unless it is a
+30-min leg — then the other account books a normal hour (every day ≥ 1 h). No leg → the
+normal one-hour booking from the same search results. Only one day per weekend: when an
+earlier consecutive two-hour day (Sat) already holds `window_minutes`, day 8 gets one
+hour. `cancel` routes a 2nd-member reservation to the 2nd login (lazy), falling back to
+the main login. Verified live 2026-11-30: each login *lists* the whole household's
+reservations, but only gets a cancel link (`registeredMembers[].cancelCtas`) for its
+**own** — so the attendee id for a 2nd-member reservation is taken from the 2nd login's
+own listing, matched by `reg_id`.
+
 **Auto booking logic** (`modes.run_auto()`):
 1. Search day 8 **once** at 9 AM sharp, then retry **only the booking step** up to `retry_count` times:
    - On 5xx (server overload): retry booking the same slot — avoids releasing the slot between attempts — after waiting `retry_delay_seconds`
@@ -114,6 +137,8 @@ Every API request requires the `ocp-apim-subscription-key` header (hardcoded) pl
 | `member_ids` | Household member IDs for reservation lookup (find in DevTools network tab on the reservations page) |
 | `retry_count` | Number of attempts for day 8 |
 | `retry_delay_seconds` | Wait between day-8 retries |
+| `second_account` | Optional `{username, password, member_id}` — 2nd household login (its own credentials) for weekend two hours |
+| `two_hour` | Optional overrides: `days`, `window_start`, `window_minutes`, `splits` (defaults in `config.TWO_HOUR_DEFAULTS`) |
 
 ## Syncing code to the VPS
 

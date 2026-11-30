@@ -8,7 +8,7 @@ subprocess output. No network, no I/O beyond the stdout print in `emit_report`.
 from datetime import date
 
 from lifetime_reserve.protocol import REPORT_START, REPORT_END
-from lifetime_reserve.slots import fmt_slots
+from lifetime_reserve.slots import fmt_slots, _to_minutes, _from_minutes
 
 
 def _upcoming_block(labels):
@@ -22,11 +22,48 @@ def emit_report(text):
     print(f"\n{REPORT_START}\n{text}\n{REPORT_END}\n", flush=True)
 
 
-def build_auto_report(status, target_date, booked_slot, day8_slots, reservation_labels):
-    """status is one of: booked | already_reserved | no_courts | no_preferred | booking_failed."""
+def fmt_leg(leg):
+    """{'slot', 'minutes', 'account'} → '7:00–8:00 AM Court 3 (main)'."""
+    slot, minutes = leg["slot"], leg["minutes"]
+    start = _to_minutes(slot["time"])
+    s_txt, e_txt = _from_minutes(start), _from_minutes(start + minutes)
+    s_short = s_txt.rsplit(" ", 1)[0] if s_txt[-2:] == e_txt[-2:] else s_txt
+    return f"{s_short}–{e_txt} {slot.get('resourceName', '')} ({leg['account']})"
+
+
+def _two_hour_lines(status, two_hour, date_label):
+    """Report lines for a two-hour attempt (booked, partial, or fallen back to 1 h)."""
+    legs = [l for l in (two_hour or {}).get("legs", []) if l]
+    topup = (two_hour or {}).get("topup")
+    if status == "booked_two_hour":
+        return [f"*Booked 2 hours on {date_label}:*"] + [f"• {fmt_leg(l)}" for l in legs]
+    if status == "booked_partial":
+        out = [f"*Booked part of the 2 hours on {date_label}* — the other leg was lost:"]
+        out += [f"• {fmt_leg(l)}" for l in legs]
+        if topup:
+            out.append(f"• {fmt_leg(topup)} — extra hour (the held leg was under an hour)")
+        return out
+    if two_hour is not None:
+        why = ("no two-hour pair available" if two_hour.get("status") == "no_pair"
+               else "every two-hour option was lost")
+        return [f"_2-hour attempt: {why} — tried one hour instead_"]
+    return []
+
+
+def build_auto_report(status, target_date, booked_slot, day8_slots, reservation_labels,
+                      two_hour=None, title=None):
+    """status is one of: booked | already_reserved | no_courts | no_preferred |
+    booking_failed | booked_two_hour | booked_partial. `two_hour` is the two-hour
+    attempt's result (None on a one-hour day)."""
     today = date.today()
     date_label = target_date.strftime("%a %b %-d")
-    parts = [f"*Auto-reserve · {today.strftime('%a %b %-d')}*", ""]
+    title = title or "Auto-reserve"
+    parts = [f"*{title} · {today.strftime('%a %b %-d')}*", ""]
+    if status in ("booked_two_hour", "booked_partial"):
+        parts += _two_hour_lines(status, two_hour, date_label)
+        parts += ["", _upcoming_block(reservation_labels)]
+        return "\n".join(parts)
+    parts += _two_hour_lines(status, two_hour, date_label)
     if status == "booked":
         parts.append(f"*Booked:* {booked_slot['time']} {booked_slot['resourceName']} on {date_label}")
     elif status == "already_reserved":
