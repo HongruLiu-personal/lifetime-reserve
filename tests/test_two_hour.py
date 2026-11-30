@@ -531,3 +531,9 @@ def test_slack_signature_line_is_ignored():
     args, _, _ = build_command("<@U1> reserve 2026-12-06 2h\n*Sent using* Claude")
     assert args == ["--date", "2026-12-06", "--two-hour"]
     assert build_command("<@U1> list\n*Sent using* Claude")[0] == ["--list"]
+
+
+def test_slack_signature_without_newline_or_with_underscores():
+    from lifetime_reserve.slackbot.events import build_command
+    assert build_command("<@U1> reserve 2h *Sent using* Claude")[1].startswith("`2h` needs a date")
+    assert build_command("<@U1> list\n\n_Sent using_ Claude")[0] == ["--list"]

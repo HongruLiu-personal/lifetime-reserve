@@ -45,7 +45,7 @@ NUMERIC_DATE_RE = re.compile(r"\b(\d{1,2})[/-](\d{1,2})(?:[/-](\d{2,4}))?\b")
 
 
 # Signature some Slack clients append on its own line, e.g. "*Sent using* Claude".
-SIGNATURE_RE = re.compile(r"\n\s*\*?Sent using\*?\b.*$", re.IGNORECASE | re.DOTALL)
+SIGNATURE_RE = re.compile(r"\s*[*_]?Sent using[*_]?\s.*$", re.IGNORECASE | re.DOTALL)
 
 
 def strip_mention(text: str) -> str:

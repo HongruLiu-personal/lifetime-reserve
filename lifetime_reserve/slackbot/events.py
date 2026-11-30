@@ -59,6 +59,7 @@ def build_command(raw_text: str):
     First word decides the command: `cancel` → cancel, `list` → list; otherwise a
     leading `reserve` is stripped and the remainder is parsed by parse_command_text.
     """
+    log.info("Command text: %r", raw_text[:200])
     text = strip_mention(raw_text).strip()
     lower = text.lower()
 
