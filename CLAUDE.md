@@ -93,7 +93,7 @@ Every API request requires the `ocp-apim-subscription-key` header (hardcoded) pl
 **Pre-9 AM work** (`cli.main` → `modes.prepare_auto`, before `--wait-until`): the reservation
 lookup (~1.3 s, used to sit on the 9 AM critical path), the weekend decision, the 2nd
 login, an extra cloned session for parallel searches, and a connection warm-up of every
-session 2 s before the target (`LifetimeClient.warm` — the idle keep-alive made the first
+session 5 s before the target (`LifetimeClient.warm` — the idle keep-alive made the first
 9 AM search ~1.0 s instead of ~0.3 s). After 9 AM only search + book remain.
 
 **Weekend two hours** (`second_account` set; `modes.decide_mode` / `book_two_hour`):

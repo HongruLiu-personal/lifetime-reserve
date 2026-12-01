@@ -78,7 +78,8 @@ def login_with_retry(client, config, attempts=3, creds=None):
     raise RuntimeError(f"All {attempts} login attempts failed: {last}")
 
 
-WARM_LEAD_SECONDS = 2.0  # fire the connection warm-up this long before --wait-until
+WARM_LEAD_SECONDS = 5.0  # fire the connection warm-up this long before --wait-until
+# (2.0 s was too short: on 2026-12-01 the warm-up took 2.69 s and delayed the 9 AM search)
 
 
 def _sleep_until(mono_target):

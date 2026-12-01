@@ -65,7 +65,7 @@ If one leg is lost for good the other is kept (plus a normal hour on the other a
 if the kept leg is only 30 min); if neither lands, the normal one-hour booking runs.
 
 Use `--wait-until 09:00:00` to log in early (eliminating the ~5s login delay) and fire the first booking attempt right at 9 AM. Everything else that can happen early does:
-the reservation lookup, the weekend decision, the 2nd login, and a connection warm-up 2 s
+the reservation lookup, the weekend decision, the 2nd login, and a connection warm-up 5 s
 before the target, so 9 AM starts straight at the search. Schedule the job at **8:55 AM** instead of 9 AM when using this flag.
 
 ## Scheduling
